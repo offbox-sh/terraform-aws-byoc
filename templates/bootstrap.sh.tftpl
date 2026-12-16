@@ -1,0 +1,78 @@
+#!/bin/bash
+set -euo pipefail
+exec > >(tee -a /var/log/offbox-bootstrap.log) 2>&1
+
+control='${control_url}'
+case $(uname -m) in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=arm64 ;;
+  *) echo "no Offbox build for $(uname -m)" >&2; exit 1 ;;
+esac
+hostd=offbox-hostd-linux-$arch
+guestd=offbox-guestd-linux-$arch
+
+work=$(mktemp -d)
+cd "$work"
+cat > release.pub <<'KEY'
+${release_key}
+KEY
+
+fetch_release() {
+  local f
+  rm -f SHA256SUMS SHA256SUMS.ed25519.sig "$hostd" "$guestd" message wanted
+  for f in SHA256SUMS SHA256SUMS.ed25519.sig "$hostd" "$guestd"; do
+    curl -fsS --retry 5 --retry-delay 2 --max-time 600 -o "$f" "$control/dl/$f" || return 1
+  done
+  # The signature covers a label followed by the manifest.
+  { printf 'hatch-release-v1\0'; cat SHA256SUMS; } > message
+  openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in message -sigfile SHA256SUMS.ed25519.sig >/dev/null || return 1
+  grep -E "^[0-9a-f]{64}  ($hostd|$guestd)\$" SHA256SUMS > wanted || return 1
+  [[ $(wc -l < wanted) -eq 2 ]] || return 1
+  sha256sum --check --strict --quiet wanted || return 1
+}
+
+verified=''
+for attempt in 1 2 3 4 5 6; do
+  if fetch_release; then verified=1; break; fi
+  echo "release not verified (attempt $attempt); trying again" >&2
+  sleep 15
+done
+[[ -n $verified ]] || { echo "no release Offbox signed could be downloaded from $control: nothing was installed" >&2; exit 1; }
+
+install -d -m 0755 /opt/hatch
+install -m 0755 "$hostd" /opt/hatch/offbox-hostd
+install -m 0755 "$guestd" /opt/hatch/offbox-guestd
+
+nvme=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/ {print $1; exit}')
+if [[ -n $nvme ]]; then
+  /opt/hatch/offbox-hostd --setup "$nvme"
+else
+  /opt/hatch/offbox-hostd --setup
+fi
+
+cat > /etc/systemd/system/offbox-hostd.service <<'UNIT'
+[Unit]
+Description=Offbox host
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+ExecStartPre=/opt/hatch/offbox-hostd --join-aws --control-url ${control_url} --data-dir /srv/hatch
+ExecStart=/opt/hatch/offbox-hostd --data-dir /srv/hatch --sealed-pool ${pool} --sealed-account ${account} --sealed-region ${region} --sealed-prefix ${prefix}
+%{ if auto_update ~}
+Environment=OFFBOX_HOST_GUEST_UPDATES=1
+Environment=OFFBOX_HOST_SELF_UPDATES=1
+%{ endif ~}
+Restart=always
+RestartSec=10
+# KillMode=process: machines keep running across a restart of offbox-hostd.
+KillMode=process
+TimeoutStopSec=30
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now --no-block offbox-hostd
+cd /
+rm -rf "$work"
+echo "offbox host installed; journalctl -u offbox-hostd shows it joining pool ${pool}"
