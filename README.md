@@ -8,7 +8,7 @@ It creates a **sealed pool**: EC2 hosts that run your organisation's machines as
 
 ```hcl
 module "offbox" {
-  source = "git::https://github.com/offbox-sh/terraform-aws-byoc.git?ref=v0.1.0"
+  source = "git::https://github.com/offbox-sh/terraform-aws-byoc.git?ref=v0.1.1"
 
   org_id           = "org_0123456789abcdefghjkmnpqrs"
   offbox_principal = "arn:aws:iam::980575845601:role/offbox-control-plane"
